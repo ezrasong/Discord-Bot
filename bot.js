@@ -14,12 +14,16 @@ const {
     ButtonBuilder,
     ButtonStyle,
     EmbedBuilder,
+    escapeMarkdown,
 } = require('discord.js');
 const fs = require('fs');
 const path = require('path');
 const { LavalinkManager } = require('lavalink-client');
-const { getPreview: spotifyGetPreview, getTracks: spotifyGetTracks } =
-    require('spotify-url-info')(fetch);
+const { parseRoster, rosterChanges } = require('./game-roster');
+const { QUEUE_LIMIT, queuePage, enqueueTracks } = require('./music-queue');
+const { getDetails: spotifyGetDetails } = require('spotify-url-info')((url, options) =>
+    fetch(url, { ...options, signal: AbortSignal.timeout(10_000) })
+);
 
 const TOKEN = process.env.BOT_TOKEN;
 if (!TOKEN) {
@@ -147,6 +151,14 @@ if (MUSIC_ENABLED) {
         );
     });
 
+    lavalink.on('trackError', async (player, track) => {
+        const channel = client.channels.cache.get(player.textChannelId);
+        await channel?.send({
+            content: "Couldn't play **" + musicLabel(track?.info?.title) + "**.",
+            allowedMentions: { parse: [] },
+        }).catch(() => {});
+    });
+
     lavalink.on('queueEnd', async (player) => {
         await clearNowPlaying(player).catch(() => {});
         const channel = client.channels.cache.get(player.textChannelId);
@@ -190,10 +202,10 @@ function buildNowPlayingPayload(player) {
     const embed = new EmbedBuilder()
         .setColor(0x5865f2)
         .setAuthor({ name: player.paused ? 'Paused' : 'Now Playing' })
-        .setTitle(info.title || 'Unknown Track')
+        .setTitle((info.title || 'Unknown Track').slice(0, 256))
         .setURL(info.uri || null)
         .addFields(
-            { name: 'Artist', value: info.author || 'Unknown', inline: true },
+            { name: 'Artist', value: (info.author || 'Unknown').slice(0, 128), inline: true },
             {
                 name: 'Duration',
                 value: info.isStream ? 'LIVE' : formatTrackTime(info.duration ?? 0),
@@ -264,6 +276,10 @@ function buildNowPlayingPayload(player) {
             .setLabel(REPEAT_LABELS[repeat] || 'Loop: Off')
             .setStyle(repeat === 'off' ? ButtonStyle.Secondary : ButtonStyle.Success),
         new ButtonBuilder()
+            .setCustomId('music:open-queue')
+            .setLabel('Queue')
+            .setStyle(ButtonStyle.Secondary),
+        new ButtonBuilder()
             .setCustomId('music:stop')
             .setEmoji('⏹️')
             .setLabel('Stop')
@@ -322,108 +338,89 @@ async function clearNowPlaying(player) {
 
 const SPOTIFY_URL_RE = /^https?:\/\/(?:open\.spotify\.com|spotify\.link)\/.+/i;
 const SPOTIFY_RESOLVE_BATCH = 5;
+const musicTasks = new Map();
 
-function isSpotifyUrl(s) {
-    return SPOTIFY_URL_RE.test(s);
-}
-
-async function resolveSpotifyMeta(url) {
-    const [preview, tracks] = await Promise.all([
-        spotifyGetPreview(url),
-        spotifyGetTracks(url),
-    ]);
-    return {
-        type: preview?.type ?? 'track',
-        name: preview?.title ?? 'Spotify',
-        items: (tracks ?? [])
-            .filter((t) => t?.name)
-            .map((t) => ({
-                title: t.name,
-                artist: t.artist || '',
-            })),
-    };
-}
-
-async function resolveYoutubeForSpotify(player, item, requester) {
-    const q = `${item.title} ${item.artist}`.trim();
+async function serializeMusic(guildId, task) {
+    const previous = musicTasks.get(guildId) ?? Promise.resolve();
+    const pending = previous.catch(() => {}).then(task);
+    musicTasks.set(guildId, pending);
     try {
-        const res = await player.search({ query: q, source: 'ytmsearch' }, requester);
-        return res?.tracks?.[0] ?? null;
-    } catch (e) {
-        console.error(`[spotify] ytmsearch failed for "${q}":`, e?.message ?? e);
-        return null;
+        return await pending;
+    } finally {
+        if (musicTasks.get(guildId) === pending) musicTasks.delete(guildId);
     }
 }
 
-async function queueSpotifyUrl(player, url, interaction) {
-    let meta;
-    try {
-        meta = await resolveSpotifyMeta(url);
-    } catch (e) {
-        console.error('[spotify] resolve failed:', e?.message ?? e);
-        await interaction.editReply(
-            `Couldn't read that Spotify link: ${e.message || 'unknown error'}.`
-        );
-        return false;
-    }
-    if (!meta.items.length) {
-        await interaction.editReply('No tracks found in that Spotify link.');
-        return false;
-    }
+function musicLabel(text) {
+    return escapeMarkdown(String(text || 'Unknown track').replace(/[\r\n]+/g, ' ').slice(0, 75));
+}
 
-    const wasPlayingOrPaused = player.playing || player.paused;
+function buildQueuePayload(player, requestedPage = 1) {
+    const { queue } = player;
+    const { page, pageCount, start, tracks, duration } = queuePage(queue, requestedPage);
+    const current = queue.current;
+    const lines = [current
+        ? (player.paused ? '**Paused:** ' : '**Now playing:** ') + musicLabel(current.info.title)
+        : 'Nothing playing.'];
+    if (tracks.length) {
+        lines.push('', '**Up next**', ...tracks.map((track, i) => {
+            const time = track.info.isStream ? 'LIVE' : formatTrackTime(track.info.duration ?? 0);
+            return (start + i + 1) + '. ' + musicLabel(track.info.title) + ' · ' + time;
+        }));
+    } else {
+        lines.push('', 'The upcoming queue is empty.');
+    }
+    lines.push('', queue.tracks.length + ' queued · ' + formatTrackTime(duration) +
+        ' total (excluding live streams) · Page ' + page + '/' + pageCount);
+    if (player.repeatMode && player.repeatMode !== 'off') lines.push(REPEAT_LABELS[player.repeatMode]);
+    const components = pageCount === 1 ? [] : [new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId('music:queue-page:' + (page - 1))
+            .setLabel('Previous').setStyle(ButtonStyle.Secondary).setDisabled(page === 1),
+        new ButtonBuilder().setCustomId('music:queue-page:' + (page + 1))
+            .setLabel('Next').setStyle(ButtonStyle.Secondary).setDisabled(page === pageCount)
+    )];
+    return { content: lines.join('\n'), components, allowedMentions: { parse: [] } };
+}
 
-    if (meta.type === 'track') {
-        const track = await resolveYoutubeForSpotify(player, meta.items[0], interaction.user);
-        if (!track) {
-            await interaction.editReply(
-                `Couldn't find **${meta.items[0].title}** on YouTube Music.`
-            );
-            return false;
+async function resolveSpotify(node, url, interaction) {
+    if (new URL(url).hostname === 'spotify.link') {
+        const redirect = await fetch(url, { redirect: 'manual', signal: AbortSignal.timeout(8_000) });
+        const location = redirect.headers.get('location');
+        await redirect.body?.cancel();
+        const target = location && new URL(location, url);
+        if (target?.protocol !== 'https:' || target.hostname !== 'open.spotify.com') {
+            throw new Error('Spotify short link did not point to open.spotify.com.');
         }
-        await player.queue.add(track);
-        await interaction.editReply(
-            `Queued: **${meta.items[0].title}** — ${meta.items[0].artist || 'Unknown'} *(via YouTube Music)*`
-        );
-        if (!player.playing && !player.paused) await player.play();
-        if (wasPlayingOrPaused) await renderNowPlaying(player).catch(() => {});
-        return true;
+        url = target.href;
     }
-
-    await interaction.editReply(
-        `Resolving **${meta.items.length}** tracks from **${meta.name}**…`
-    );
-
-    const queued = [];
-    let failed = 0;
-    for (let i = 0; i < meta.items.length; i += SPOTIFY_RESOLVE_BATCH) {
-        const batch = meta.items.slice(i, i + SPOTIFY_RESOLVE_BATCH);
-        const results = await Promise.all(
-            batch.map((item) => resolveYoutubeForSpotify(player, item, interaction.user))
-        );
-        for (const t of results) {
-            if (t) queued.push(t);
-            else failed++;
+    const { preview, tracks } = await spotifyGetDetails(url);
+    const items = (tracks ?? []).filter((track) => track?.name);
+    const name = musicLabel(preview?.title || 'Spotify');
+    if (!items.length) return { tracks: [], name, failed: 0, omitted: 0 };
+    const found = [];
+    const total = Math.min(items.length, QUEUE_LIMIT);
+    const deadline = Date.now() + 120_000;
+    let processed = 0;
+    while (processed < total && Date.now() < deadline) {
+        const results = await Promise.all(items.slice(processed, Math.min(total, processed + SPOTIFY_RESOLVE_BATCH))
+            .map(async (item) => {
+                const query = (item.name + ' ' + (item.artist ?? '')).trim();
+                for (const source of ['ytmsearch', 'ytsearch']) {
+                    const result = await node.search({ query, source }, interaction.user).catch(() => null);
+                    if (result?.tracks?.length) return result.tracks[0];
+                }
+                return null;
+            }));
+        found.push(...results.filter(Boolean));
+        processed += results.length;
+        if (processed % 25 === 0 && processed < total) {
+            await interaction.editReply('Matching tracks from **' + name + '** (' +
+                processed + '/' + total + ')…').catch(() => {});
         }
     }
-
-    if (!queued.length) {
-        await interaction.editReply(
-            `Couldn't find any tracks from **${meta.name}** on YouTube Music.`
-        );
-        return false;
-    }
-
-    await player.queue.add(queued);
-    if (!player.playing && !player.paused) await player.play();
-
-    const summary = failed
-        ? `Queued **${queued.length}** of ${meta.items.length} tracks from **${meta.name}** (${failed} not found) *(via YouTube Music)*.`
-        : `Queued **${queued.length}** tracks from **${meta.name}** *(via YouTube Music)*.`;
-    await interaction.editReply(summary);
-    if (wasPlayingOrPaused) await renderNowPlaying(player).catch(() => {});
-    return true;
+    return { tracks: found, name, failed: processed - found.length, omitted: items.length - processed };
 }
+
 
 // --- State ---
 const muteEndTimes = new Map();
@@ -918,14 +915,18 @@ async function checkServerStatus(instanceId) {
         }
         throw e;
     }
-    if (isInstanceUnavailable(status?.Title) || status?.State == null) {
+    if (isInstanceUnavailable(status?.Title)) {
         return { online: false, stateName: 'Unavailable', count: 0, maxCount: 0 };
+    }
+    if (status?.State == null || !Number.isFinite(Number(status.State))) {
+        throw new Error('AMP did not return an instance state.');
     }
     const stateCode = Number(status.State);
     const metric = status?.Metrics?.['Active Users'];
     const toCount = (v) => {
+        if (v == null || v === '') return null;
         const n = Number(v);
-        return Number.isFinite(n) ? n : 0;
+        return Number.isSafeInteger(n) && n >= 0 ? n : null;
     };
     return {
         online: stateCode === AMP_STATE_READY,
@@ -966,9 +967,18 @@ async function resolveWatchChannel(watch) {
     );
 }
 
+let watchPollRunning = false;
 async function pollServerWatches() {
-    if (!ampConfigured() || serverWatches.size === 0) return;
+    if (!ampConfigured() || serverWatches.size === 0 || watchPollRunning) return;
+    watchPollRunning = true;
+    try {
+        await updateServerWatches();
+    } finally {
+        watchPollRunning = false;
+    }
+}
 
+async function updateServerWatches() {
     for (const watch of serverWatches.values()) {
         const name = watch.name || ampInstanceName(watch.instanceId);
 
@@ -984,6 +994,18 @@ async function pollServerWatches() {
             `players=${result.count}/${result.maxCount} lastOnline=${watch.lastOnline}`
         );
 
+        let roster = null;
+        if (result.online) {
+            try {
+                roster = parseRoster(await ampCall('Core/GetUserList', {}, watch.instanceId), result.count);
+            } catch (error) {
+                ampLog('[watch] player list unavailable:', error?.message);
+            }
+        }
+        result.count ??= roster?.size ?? watch.lastCount ?? 0;
+        const previousRoster = watch.roster;
+        watch.roster = roster;
+        if (serverWatches.get(watch.instanceId) !== watch) continue;
         const channel = await resolveWatchChannel(watch);
 
         // First observation just seeds the baseline — no announcement.
@@ -1011,8 +1033,24 @@ async function pollServerWatches() {
             continue;
         }
 
-        // Player count changes while online.
-        if (result.online && channel && result.count !== watch.lastCount) {
+        if (result.online && channel && previousRoster && roster) {
+            const { joined, left } = rosterChanges(previousRoster, roster);
+            const describe = (names, verb) => {
+                const shown = names.slice(0, 6).map(musicLabel);
+                return shown.join(', ') + (names.length > shown.length
+                    ? ' and ' + (names.length - shown.length) + ' more' : '') + ' ' + verb;
+            };
+            const changes = [];
+            if (joined.length) changes.push(describe(joined, 'joined'));
+            if (left.length) changes.push(describe(left, 'left'));
+            if (changes.length) {
+                const total = result.count + (result.maxCount ? '/' + result.maxCount : '');
+                await channel.send({
+                    content: '**' + musicLabel(name) + '**: ' + changes.join('; ') + ' · ' + total + ' online.',
+                    allowedMentions: { parse: [] },
+                }).catch((error) => console.error('[watch] player announcement failed:', error?.message));
+            }
+        } else if (result.online && channel && result.count !== watch.lastCount) {
             const delta = result.count - watch.lastCount;
             const n = Math.abs(delta);
             const verb = delta > 0 ? 'joined' : 'left';
@@ -1035,6 +1073,7 @@ function ampConfigured() {
 async function ampLogin() {
     const res = await fetch(`${AMP_URL.replace(/\/$/, '')}/API/Core/Login`, {
         method: 'POST',
+        signal: AbortSignal.timeout(8_000),
         headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
         body: JSON.stringify({
             username: AMP_USERNAME,
@@ -1066,6 +1105,7 @@ async function ampCallRaw(endpoint, body = {}) {
     const url = `${AMP_URL.replace(/\/$/, '')}/API/${endpoint}`;
     const send = () => fetch(url, {
         method: 'POST',
+        signal: AbortSignal.timeout(8_000),
         headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
         body: JSON.stringify({ SESSIONID: ampSessionId, ...body }),
     });
@@ -1078,7 +1118,7 @@ async function ampCallRaw(endpoint, body = {}) {
         res = await send();
     }
     const text = await res.text();
-    ampLog(`[amp] <- ${endpoint} ${res.status} ${text.slice(0, 300)}`);
+    ampLog(`[amp] <- ${endpoint} ${res.status}`);
     if (!res.ok) throw new Error(`AMP ${endpoint} HTTP ${res.status}: ${text.slice(0, 200)}`);
     return text ? JSON.parse(text) : {};
 }
@@ -1167,6 +1207,7 @@ async function ampCall(endpoint, body = {}, selector) {
     const url = `${AMP_URL.replace(/\/$/, '')}/API/ADSModule/Servers/${instanceId}/API/${endpoint}`;
     const send = (s) => fetch(url, {
         method: 'POST',
+        signal: AbortSignal.timeout(8_000),
         headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
         body: JSON.stringify({ SESSIONID: s, ...body }),
     });
@@ -1179,7 +1220,7 @@ async function ampCall(endpoint, body = {}, selector) {
         res = await send(sid);
     }
     const text = await res.text();
-    ampLog(`[amp] <- ADSModule/Servers/${instanceId}/API/${endpoint} ${res.status} ${text.slice(0, 300)}`);
+    ampLog(`[amp] <- ADSModule/Servers/${instanceId}/API/${endpoint} ${res.status}`);
     if (!res.ok) throw new Error(`AMP ${endpoint} HTTP ${res.status}: ${text.slice(0, 200)}`);
     return text ? JSON.parse(text) : {};
 }
@@ -1278,7 +1319,7 @@ const commands = [
         ),
     new SlashCommandBuilder()
         .setName('serverwatch')
-        .setDescription('Watch an AMP game server and announce up/down + player changes.')
+        .setDescription('Watch an AMP game server and announce player joins and leaves.')
         .addSubcommand((sc) =>
             sc
                 .setName('add')
@@ -1349,10 +1390,15 @@ if (MUSIC_ENABLED) {
             .setDescription('Play a song from a URL or search query (YouTube, SoundCloud, Spotify, etc).')
             .addStringOption((o) =>
                 o.setName('query').setDescription('URL or search query').setRequired(true)
-            ),
+            )
+            .addBooleanOption((o) => o.setName('next').setDescription('Place these tracks at the front of the queue.')),
         new SlashCommandBuilder().setName('skip').setDescription('Skip the current song.'),
         new SlashCommandBuilder().setName('stop').setDescription('Stop playback and clear the queue.'),
-        new SlashCommandBuilder().setName('queue').setDescription('Show the song queue.'),
+        new SlashCommandBuilder().setName('queue').setDescription('Browse the song queue.')
+            .addIntegerOption((o) => o.setName('page').setDescription('Queue page to open').setMinValue(1)),
+        new SlashCommandBuilder().setName('move').setDescription('Move an upcoming track.')
+            .addIntegerOption((o) => o.setName('from').setDescription('Current queue position').setMinValue(1).setRequired(true))
+            .addIntegerOption((o) => o.setName('to').setDescription('New queue position').setMinValue(1).setRequired(true)),
         new SlashCommandBuilder().setName('nowplaying').setDescription('Show the currently playing song.'),
         new SlashCommandBuilder().setName('pause').setDescription('Pause playback.'),
         new SlashCommandBuilder().setName('resume').setDescription('Resume playback.'),
@@ -1415,6 +1461,7 @@ const MUSIC_COMMANDS = new Set([
     'skip',
     'stop',
     'queue',
+    'move',
     'nowplaying',
     'pause',
     'resume',
@@ -1446,58 +1493,98 @@ async function handleMusicCommand(interaction) {
             });
         }
         const query = interaction.options.getString('query').trim();
+        const existing = lavalink.getPlayer(interaction.guildId);
+        if (existing && existing.voiceChannelId !== vc.id) {
+            return interaction.reply({
+                content: 'Join the bot\'s voice channel to add tracks.',
+                flags: MessageFlags.Ephemeral,
+            });
+        }
+        const node = existing?.node ?? lavalink.nodeManager.leastUsedNodes()[0];
+        if (!node?.connected) {
+            return interaction.reply({ content: 'Music is temporarily unavailable.', flags: MessageFlags.Ephemeral });
+        }
+        if (!query) return interaction.reply({ content: 'Enter a song or a link.', flags: MessageFlags.Ephemeral });
+        if (existing && existing.queue.tracks.length >= QUEUE_LIMIT) {
+            return interaction.reply({ content: 'The queue is full (' + QUEUE_LIMIT + ' tracks).', flags: MessageFlags.Ephemeral });
+        }
         await interaction.deferReply();
 
-        let player = lavalink.getPlayer(interaction.guildId);
-        if (!player) {
-            player = lavalink.createPlayer({
+        const spotify = SPOTIFY_URL_RE.test(query);
+        const next = interaction.options.getBoolean('next') ?? false;
+        let selection;
+        if (spotify) {
+            await interaction.editReply('Matching Spotify tracks on YouTube Music…');
+            selection = await resolveSpotify(node, query, interaction).catch((error) => {
+                console.error('[spotify] metadata lookup failed:', error?.message);
+                return null;
+            });
+            if (!selection) return interaction.editReply("Couldn't read that Spotify link. Check that it is public.");
+        } else {
+            const options = /^https?:\/\//i.test(query) ? { query } : { query, source: 'ytmsearch' };
+            let result = await node.search(options, interaction.user);
+            if (options.source && !result.tracks?.length) {
+                result = await node.search({ query, source: 'ytsearch' }, interaction.user);
+            }
+            if (result.loadType === 'error') {
+                return interaction.editReply('The music source could not load that request. Try another link or search.');
+            }
+            selection = result.loadType === 'playlist'
+                ? { tracks: result.tracks, name: musicLabel(result.playlist?.name || 'Playlist') }
+                : { tracks: result.tracks.slice(0, 1) };
+        }
+        if (!selection.tracks.length) {
+            return interaction.editReply(spotify ? 'No playable matches found for that Spotify link.' : 'No playable tracks found.');
+        }
+
+        return serializeMusic(interaction.guildId, async () => {
+            let player = lavalink.getPlayer(interaction.guildId);
+            const voiceChannelId = interaction.guild.voiceStates.cache.get(interaction.user.id)?.channelId;
+            if (voiceChannelId !== vc.id || (player && player.voiceChannelId !== vc.id)) {
+                return interaction.editReply('Join the correct voice channel and try again.');
+            }
+            const existingPlayer = Boolean(player);
+            player ??= lavalink.createPlayer({
                 guildId: interaction.guildId,
                 voiceChannelId: vc.id,
                 textChannelId: interaction.channelId,
                 selfDeaf: true,
                 volume: musicVolumes.get(interaction.guildId) ?? DEFAULT_MUSIC_VOLUME,
             });
-        }
-        if (!player.connected) await player.connect();
-
-        if (isSpotifyUrl(query)) {
-            await queueSpotifyUrl(player, query, interaction);
-            return;
-        }
-
-        const isUrl = /^https?:\/\//i.test(query);
-        const searchOptions = isUrl ? { query } : { query, source: 'ytmsearch' };
-
-        let res;
-        try {
-            res = await player.search(searchOptions, interaction.user);
-        } catch (e) {
-            console.error('[lavalink] search failed:', e);
-            return interaction.editReply(`Search failed: ${e.message}`);
-        }
-
-        if (!res || !res.tracks?.length) {
-            return interaction.editReply('No results found.');
-        }
-
-        const wasPlayingOrPaused = player.playing || player.paused;
-        if (res.loadType === 'playlist') {
-            await player.queue.add(res.tracks);
-            await interaction.editReply(
-                `Queued **${res.tracks.length}** tracks from **${res.playlist?.name ?? 'playlist'}**.`
-            );
-        } else {
-            await player.queue.add(res.tracks[0]);
-            await interaction.editReply(`Queued: **${res.tracks[0].info.title}**`);
-        }
-
-        if (!player.playing && !player.paused) await player.play();
-        if (wasPlayingOrPaused) {
-            await renderNowPlaying(player).catch(() => {});
-        }
-        return;
+            let count;
+            try {
+                if (!player.connected) await player.connect();
+                count = await enqueueTracks(player, selection.tracks, next);
+            } catch (error) {
+                if (!existingPlayer) await player.destroy().catch(() => {});
+                throw error;
+            }
+            if (!count) return interaction.editReply('The queue is full (' + QUEUE_LIMIT + ' tracks).');
+            const prefix = next ? 'Queued next: ' : 'Queued: ';
+            const description = selection.name
+                ? '**' + count + '** track' + (count === 1 ? '' : 's') + ' from **' + selection.name + '**'
+                : '**' + musicLabel(selection.tracks[0].info.title) + '**';
+            const notes = [];
+            if (spotify) notes.push('via YouTube Music / YouTube');
+            if (selection.failed) notes.push(selection.failed + ' unmatched');
+            if (selection.omitted) notes.push(selection.omitted + ' not processed within import limits');
+            if (selection.tracks.length > count) notes.push((selection.tracks.length - count) + ' did not fit in the queue');
+            await interaction.editReply({
+                content: prefix + description + (notes.length ? ' (' + notes.join(', ') + ')' : '') + '.',
+                allowedMentions: { parse: [] },
+            });
+            if (existingPlayer) await renderNowPlaying(player).catch(() => {});
+        });
     }
 
+    if (commandName === 'queue' || commandName === 'nowplaying') {
+        return handleMusicControl(interaction);
+    }
+    return serializeMusic(interaction.guildId, () => handleMusicControl(interaction));
+}
+
+async function handleMusicControl(interaction) {
+    const { commandName } = interaction;
     const player = lavalink.getPlayer(interaction.guildId);
     if (!player) {
         return interaction.reply({
@@ -1506,11 +1593,19 @@ async function handleMusicCommand(interaction) {
         });
     }
 
+    if (!['queue', 'nowplaying'].includes(commandName) &&
+        interaction.member?.voice?.channelId !== player.voiceChannelId) {
+        return interaction.reply({
+            content: 'Join the bot\'s voice channel to control playback.',
+            flags: MessageFlags.Ephemeral,
+        });
+    }
+
     if (commandName === 'skip') {
         if (!player.queue.current) {
             return interaction.reply({ content: 'Nothing to skip.', flags: MessageFlags.Ephemeral });
         }
-        await player.skip();
+        await player.skip(0, false);
         return interaction.reply({ content: 'Skipped.', flags: MessageFlags.Ephemeral });
     }
 
@@ -1520,21 +1615,31 @@ async function handleMusicCommand(interaction) {
     }
 
     if (commandName === 'queue') {
-        const current = player.queue.current;
-        const upcoming = player.queue.tracks.slice(0, 10);
-        const lines = [];
-        lines.push(current ? `**Now playing:** ${current.info.title}` : 'Nothing playing.');
-        if (player.repeatMode && player.repeatMode !== 'off') {
-            lines.push(`*Repeat:* \`${player.repeatMode}\``);
+        return interaction.reply({
+            ...buildQueuePayload(player, interaction.options.getInteger('page') ?? 1),
+            flags: MessageFlags.Ephemeral,
+        });
+    }
+
+    if (commandName === 'move') {
+        const from = interaction.options.getInteger('from') - 1;
+        const to = interaction.options.getInteger('to') - 1;
+        if (from >= player.queue.tracks.length || to >= player.queue.tracks.length) {
+            return interaction.reply({
+                content: 'Choose positions within the ' + player.queue.tracks.length + ' upcoming tracks.',
+                flags: MessageFlags.Ephemeral,
+            });
         }
-        if (upcoming.length) {
-            lines.push('', '**Up next:**');
-            upcoming.forEach((t, i) => lines.push(`${i + 1}. ${t.info.title}`));
-            if (player.queue.tracks.length > 10) {
-                lines.push(`...and ${player.queue.tracks.length - 10} more.`);
-            }
+        const track = player.queue.tracks[from];
+        if (from !== to) {
+            await player.queue.splice(from, 1);
+            await player.queue.add(track, to);
+            await renderNowPlaying(player).catch(() => {});
         }
-        return interaction.reply({ content: lines.join('\n'), flags: MessageFlags.Ephemeral });
+        return interaction.reply({
+            content: 'Moved **' + musicLabel(track.info.title) + '** to position ' + (to + 1) + '.',
+            allowedMentions: { parse: [] },
+        });
     }
 
     if (commandName === 'nowplaying') {
@@ -1675,8 +1780,11 @@ client.once(Events.ClientReady, async () => {
         console.error('[mute] restore failed:', e?.message ?? e)
     );
 
-    setTimeout(pollServerWatches, 5_000);
-    setInterval(pollServerWatches, SERVER_WATCH_POLL_INTERVAL_MS);
+    const poll = () => pollServerWatches().catch((error) =>
+        console.error('[watch] poll failed:', error?.message)
+    );
+    setTimeout(poll, 5_000);
+    setInterval(poll, SERVER_WATCH_POLL_INTERVAL_MS);
 
     setTimeout(pollInternships, INTERNSHIP_FIRST_POLL_DELAY_MS);
     setInterval(pollInternships, INTERNSHIP_POLL_INTERVAL_MS);
@@ -1773,6 +1881,13 @@ async function handleMusicButton(interaction) {
             flags: MessageFlags.Ephemeral,
         });
     }
+    const [, action, value] = interaction.customId.split(':');
+    if (action === 'open-queue') {
+        return interaction.reply({ ...buildQueuePayload(player), flags: MessageFlags.Ephemeral });
+    }
+    if (action === 'queue-page') {
+        return interaction.update(buildQueuePayload(player, Number(value) || 1));
+    }
     const memberVc = interaction.member?.voice?.channelId;
     if (!memberVc || memberVc !== player.voiceChannelId) {
         return interaction.reply({
@@ -1781,7 +1896,6 @@ async function handleMusicButton(interaction) {
         });
     }
 
-    const action = interaction.customId.split(':')[1];
     const current = player.queue?.current;
 
     try {
@@ -1793,7 +1907,7 @@ async function handleMusicButton(interaction) {
                 if (player.paused) await player.resume();
                 break;
             case 'skip':
-                if (current) await player.skip();
+                if (current) await player.skip(0, false);
                 break;
             case 'back': {
                 const prev = await player.queue.shiftPrevious().catch(() => null);
@@ -1830,7 +1944,7 @@ async function handleMusicButton(interaction) {
                 const duration = current.info.duration ?? 0;
                 const target = (player.position ?? 0) + SEEK_STEP_MS;
                 if (target >= duration) {
-                    await player.skip();
+                    await player.skip(0, false);
                 } else {
                     await player.seek(target);
                 }
@@ -1890,7 +2004,7 @@ async function handleMusicButton(interaction) {
 client.on('interactionCreate', async (interaction) => {
     if (interaction.isButton() && interaction.customId.startsWith('music:')) {
         try {
-            return await handleMusicButton(interaction);
+            return await serializeMusic(interaction.guildId, () => handleMusicButton(interaction));
         } catch (e) {
             console.error('[lavalink] music button failed:', e);
             if (!interaction.replied && !interaction.deferred) {

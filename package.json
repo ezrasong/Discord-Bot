@@ -3,7 +3,8 @@
   "private": true,
   "main": "bot.js",
   "scripts": {
-    "start": "node --max-old-space-size=64 bot.js"
+    "start": "node --max-old-space-size=64 bot.js",
+    "test": "node --test"
   },
   "dependencies": {
     "discord.js": "^14.16.3",

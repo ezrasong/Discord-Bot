@@ -7,13 +7,9 @@ server:
 lavalink:
   plugins:
     # youtube-source (https://github.com/lavalink-devs/youtube-source).
-    # The newest *release* (1.18.2, Jul 2026) predates YouTube's 2026-08-18 change that broke the TV
-    # client ("The page needs to be reloaded"), so this pins the tip of `main` as a snapshot instead
-    # (TV User-Agent fix, IOS made playable, ANDROID client bump). Snapshot versions are full 40-char
-    # commit hashes from `main`, listed at https://maven.lavalink.dev/#/snapshots/dev/lavalink/youtube/youtube-plugin
-    # and REQUIRE `snapshot: true` (otherwise Lavalink looks in the releases repo and 404s).
-    # When a release newer than 1.18.2 ships, switch back to e.g. "...:1.19.0" and `snapshot: false`.
-    - dependency: "dev.lavalink.youtube:youtube-plugin:f45bbb7aebfcbc1c553769e04af6cd43afa8b7c3"
+    # The December 5, 2026 snapshot restores Android VR playback and also
+    # includes the client fixes published after the latest stable release (1.18.2).
+    - dependency: "dev.lavalink.youtube:youtube-plugin:7e11ffa8e378047f92cf6f61306be769d3bddb80"
       snapshot: true
   pluginsDir: "./plugins"
   server:
@@ -43,7 +39,7 @@ lavalink:
     resamplingQuality: LOW
     trackStuckThresholdMs: 10000
     useSeekGhosting: true
-    youtubePlaylistLoadLimit: 6
+    youtubePlaylistLoadLimit: 30
     playerUpdateInterval: 5
     youtubeSearchEnabled: true
     soundcloudSearchEnabled: true
